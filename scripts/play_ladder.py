@@ -7,13 +7,33 @@ from pathlib import Path
 
 from poke_env import AccountConfiguration, ShowdownServerConfiguration
 
-from poba.config import BATTLE_FORMAT, RESULTS_DIR, get_local_server_config
+from poba.config import (
+    BATTLE_FORMAT,
+    PROJECT_ROOT,
+    RESULTS_DIR,
+    get_local_server_config,
+)
 from poba.evaluate import (
     build_eval_player,
     extract_ladder_records,
     plot_elo_trajectory,
     save_ladder_results,
 )
+
+
+def load_dotenv(env_path: Path = PROJECT_ROOT / ".env") -> None:
+    """Load KEY=VALUE pairs from a local .env file without overriding existing env vars."""
+    if not env_path.exists():
+        return
+    for raw_line in env_path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, value = line.split("=", 1)
+        key = key.strip()
+        value = value.strip().strip("'\"")
+        if key:
+            os.environ.setdefault(key, value)
 
 
 def validate_ladder_safety(*, server: str, mode: str, bot_registered: bool) -> None:
@@ -76,6 +96,8 @@ async def _run_ladder_session(args: argparse.Namespace) -> None:
 
 def main() -> None:
     """CLI entrypoint defaulting to a small 10-game bot-safe test batch."""
+    # Populate PS_USERNAME / PS_PASSWORD from repo-root .env before reading defaults
+    load_dotenv()
     parser = argparse.ArgumentParser(description="Play PoBa on Showdown bot ladder.")
     parser.add_argument("--checkpoint", type=Path, required=True, help="Trained model .zip path.")
     parser.add_argument(

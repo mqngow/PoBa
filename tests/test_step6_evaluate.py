@@ -4,6 +4,7 @@ import asyncio
 import csv
 import importlib.util
 import json
+import os
 import socket
 
 import gymnasium as gym
@@ -55,14 +56,14 @@ class _DummyEvalEnv(gym.Env):
         return mask
 
 
-def _load_validate_ladder_safety():
-    """Import validate_ladder_safety from scripts/play_ladder.py without sys.path edits."""
+def _load_play_ladder_module():
+    """Import scripts/play_ladder.py as a module without sys.path edits."""
     script_path = PROJECT_ROOT / "scripts" / "play_ladder.py"
     spec = importlib.util.spec_from_file_location("play_ladder", script_path)
     module = importlib.util.module_from_spec(spec)
     assert spec.loader is not None
     spec.loader.exec_module(module)
-    return module.validate_ladder_safety
+    return module
 
 
 def _is_port_open(host: str, port: int) -> bool:
@@ -134,7 +135,7 @@ def test_save_ladder_results_and_elo_plot(tmp_path) -> None:
 
 def test_play_ladder_safety_guard_blocks_unregistered_bot() -> None:
     """Unregistered accounts must be blocked from queuing the public Showdown ladder."""
-    validate_ladder_safety = _load_validate_ladder_safety()
+    validate_ladder_safety = _load_play_ladder_module().validate_ladder_safety
 
     with pytest.raises(ValueError, match="--bot-registered"):
         validate_ladder_safety(server="showdown", mode="ladder", bot_registered=False)
@@ -143,6 +144,28 @@ def test_play_ladder_safety_guard_blocks_unregistered_bot() -> None:
     validate_ladder_safety(server="showdown", mode="ladder", bot_registered=True)
     validate_ladder_safety(server="showdown", mode="accept", bot_registered=False)
     validate_ladder_safety(server="local", mode="ladder", bot_registered=False)
+
+
+def test_play_ladder_loads_dotenv(tmp_path, monkeypatch) -> None:
+    """load_dotenv should load unset credentials from .env without overriding existing env vars."""
+    load_dotenv = _load_play_ladder_module().load_dotenv
+    env_file = tmp_path / ".env"
+    env_file.write_text(
+        '# Bot credentials\nPS_USERNAME=MyBot\nPS_PASSWORD="secret_pass"\n',
+        encoding="utf-8",
+    )
+
+    # Unset variables should be loaded from .env
+    monkeypatch.delenv("PS_USERNAME", raising=False)
+    monkeypatch.delenv("PS_PASSWORD", raising=False)
+    load_dotenv(env_file)
+    assert os.environ["PS_USERNAME"] == "MyBot"
+    assert os.environ["PS_PASSWORD"] == "secret_pass"
+
+    # Pre-existing environment variables must take precedence over .env
+    monkeypatch.setenv("PS_USERNAME", "OverrideBot")
+    load_dotenv(env_file)
+    assert os.environ["PS_USERNAME"] == "OverrideBot"
 
 
 def test_live_benchmark_suite_small(tmp_path) -> None:
