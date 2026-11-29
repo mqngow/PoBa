@@ -1,0 +1,117 @@
+"""Train PoBa MaskablePPO agent across Phase A warm-up and Phase B self-play."""
+
+import argparse
+from pathlib import Path
+
+from poba.config import CHECKPOINTS_DIR, LOGS_DIR, EnvConfig, PPOConfig
+from poba.env import make_poba_env
+from poba.network import build_maskable_ppo, load_maskable_ppo
+from poba.observation import BattleObservationEncoder
+from poba.prob_tracker import ProbTracker
+from poba.self_play import CurriculumStage, OpponentPoolPlayer, run_curriculum
+
+
+def _build_stages(args: argparse.Namespace) -> list[CurriculumStage]:
+    """Assemble the curriculum stage list requested via CLI flags."""
+    if args.phase == "smoke":
+        return [CurriculumStage("random", args.n_steps)]
+    if args.phase == "warmup":
+        return [
+            CurriculumStage("random", args.random_steps),
+            CurriculumStage("max_power", args.max_power_steps),
+            CurriculumStage("simple_heuristics", args.heuristic_steps),
+        ]
+    if args.phase == "selfplay":
+        return [CurriculumStage("self_play", args.self_play_steps)]
+    return [
+        CurriculumStage("random", args.random_steps),
+        CurriculumStage("max_power", args.max_power_steps),
+        CurriculumStage("simple_heuristics", args.heuristic_steps),
+        CurriculumStage("self_play", args.self_play_steps),
+    ]
+
+
+def main() -> None:
+    """CLI entrypoint for training MaskablePPO on local Pokémon Showdown."""
+    parser = argparse.ArgumentParser(description="Train PoBa MaskablePPO agent.")
+    parser.add_argument(
+        "--phase",
+        choices=["all", "warmup", "selfplay", "smoke"],
+        default="all",
+        help="Training curriculum phase to execute.",
+    )
+    parser.add_argument("--run-name", type=str, default="poba_run", help="Run identifier.")
+    parser.add_argument("--random-steps", type=int, default=50_000)
+    parser.add_argument("--max-power-steps", type=int, default=50_000)
+    parser.add_argument("--heuristic-steps", type=int, default=100_000)
+    parser.add_argument("--self-play-steps", type=int, default=200_000)
+    parser.add_argument("--save-freq", type=int, default=25_000)
+    parser.add_argument("--n-steps", type=int, default=2048)
+    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument(
+        "--no-prob-tracker",
+        action="store_true",
+        help="Ablation mode: zero-fill unknown opponent moves and items.",
+    )
+    parser.add_argument(
+        "--sparse-rewards",
+        action="store_true",
+        help="Ablation mode: use terminal +1/-1 win/loss rewards only.",
+    )
+    parser.add_argument("--resume", type=Path, default=None, help="Checkpoint .zip to resume from.")
+    parser.add_argument("--device", type=str, default="auto", help="PyTorch device.")
+    args = parser.parse_args()
+
+    # Configure environment, ablation flags, and PPO hyperparameters
+    env_cfg = EnvConfig(
+        use_prob_tracker=not args.no_prob_tracker,
+        shaped_rewards=not args.sparse_rewards,
+    )
+    ppo_cfg = PPOConfig(
+        learning_rate=args.lr,
+        n_steps=args.n_steps,
+        batch_size=args.batch_size,
+        seed=args.seed,
+    )
+
+    tracker = ProbTracker.from_file(enabled=env_cfg.use_prob_tracker)
+    encoder = BattleObservationEncoder(prob_tracker=tracker)
+    opponent_pool = OpponentPoolPlayer(encoder=encoder, seed=args.seed, device=args.device)
+    env = make_poba_env(opponent=opponent_pool, env_config=env_cfg, prob_tracker=tracker)
+
+    ckpt_dir = CHECKPOINTS_DIR / args.run_name
+    tb_dir = LOGS_DIR / "tensorboard"
+
+    try:
+        if args.resume is not None:
+            model = load_maskable_ppo(
+                args.resume, env=env, tensorboard_log=str(tb_dir), device=args.device
+            )
+        else:
+            model = build_maskable_ppo(
+                env,
+                ppo_config=ppo_cfg,
+                tensorboard_log=tb_dir,
+                device=args.device,
+                verbose=1,
+            )
+
+        stages = _build_stages(args)
+        final_ckpt = run_curriculum(
+            model=model,
+            opponent_pool=opponent_pool,
+            stages=stages,
+            checkpoint_dir=ckpt_dir,
+            save_freq=args.save_freq,
+            tb_log_name=args.run_name,
+        )
+        print(f"\nTraining complete. Final checkpoint: {final_ckpt}")
+        print(f"TensorBoard logs: {tb_dir / args.run_name}")
+    finally:
+        env.close()
+
+
+if __name__ == "__main__":
+    main()
