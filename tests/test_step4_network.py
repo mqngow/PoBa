@@ -20,8 +20,14 @@ from poba.config import (
     get_local_server_config,
 )
 from poba.env import make_poba_env
-from poba.network import PoBaFeaturesExtractor, build_maskable_ppo, load_maskable_ppo
+from poba.network import (
+    LinearLRSchedule,
+    PoBaFeaturesExtractor,
+    build_maskable_ppo,
+    load_maskable_ppo,
+)
 from poba.observation import BattleObservationEncoder
+from poba.prob_tracker import ProbTracker
 
 
 class _DummyBattleEnv(gym.Env):
@@ -84,6 +90,42 @@ def test_features_extractor_shapes_and_gradients() -> None:
     assert th.all(extractor.species_emb.weight.grad[0] == 0)
     assert extractor.species_emb.weight.grad[1:].abs().sum() > 0
     assert extractor.mlp[0].weight.grad is not None
+
+
+def test_prob_bottleneck_and_linear_lr_schedule() -> None:
+    """Verify dedicated ProbTracker bottleneck branch and linear LR decay math."""
+    sample_stats = {
+        "Charizard": {
+            "roles": {
+                "Attacker": {
+                    "weight": 1.0,
+                    "abilities": {"Blaze": 1.0},
+                    "items": {"Heavy-Duty Boots": 1.0},
+                    "moves": {"Flamethrower": 1.0, "Hurricane": 1.0},
+                }
+            }
+        }
+    }
+    encoder = BattleObservationEncoder(ProbTracker(sample_stats, enabled=True))
+    extractor = PoBaFeaturesExtractor(encoder.observation_space, features_dim=128, prob_emb_dim=32)
+    assert extractor.prob_encoder is not None
+
+    obs = {
+        "species_ids": th.tensor([[1, 2], [3, 4]], dtype=th.int64),
+        "move_ids": th.tensor([[1, 2, 3, 4]] * 2, dtype=th.int64),
+        "move_types": th.tensor([[1, 2, 3, 4]] * 2, dtype=th.int64),
+        "continuous": th.randn(2, encoder.continuous_dim, dtype=th.float32),
+        "prob_features": th.rand(2, encoder.prob_dim, dtype=th.float32),
+    }
+    out = extractor(obs)
+    assert out.shape == (2, 128)
+    out.sum().backward()
+    assert extractor.prob_encoder[0].weight.grad is not None
+
+    sched = LinearLRSchedule(initial_lr=2e-4, min_lr=2e-5)
+    assert sched(1.0) == pytest.approx(2e-4)
+    assert sched(0.5) == pytest.approx(1.1e-4)
+    assert sched(0.0) == pytest.approx(2e-5)
 
 
 def test_maskable_ppo_save_load_and_tb_logging(tmp_path) -> None:

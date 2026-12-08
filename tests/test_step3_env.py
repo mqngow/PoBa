@@ -230,11 +230,16 @@ def test_reward_calculator_shaped_and_sparse() -> None:
 
 
 def test_observation_encoder_space_and_ablation() -> None:
-    """Verify observation_space containment, shapes/dtypes, and ProbTracker ablation toggle."""
-    m0 = _mock_move("flamethrower")
-    own = _mock_mon("Charizard", moves={"flamethrower": m0})
+    """Verify observation_space containment, STAB/bench features, and ProbTracker ablation."""
+    m0 = _mock_move("flamethrower", power=90, move_type=PokemonType.FIRE)
+    m1 = _mock_move("earthquake", power=100, move_type=PokemonType.GROUND)
+    own = _mock_mon("Charizard", moves={"flamethrower": m0, "earthquake": m1})
+    bench = _mock_mon("Venusaur", active=False, moves={"sludgebomb": _mock_move("sludgebomb", 90, PokemonType.POISON)})
     opp = _mock_mon("Charizard", moves={"flamethrower": m0})
-    battle = _mock_battle([own], avail_moves=[m0])
+    # Charizard is immune to Ground (0x) and takes 0.5x from Fire
+    opp.damage_multiplier = lambda m: 0.0 if getattr(m, "type", m) == PokemonType.GROUND else 0.5
+
+    battle = _mock_battle([own, bench], avail_moves=[m0, m1], avail_switches=[bench])
     battle.opponent_active_pokemon = opp
     battle.opponent_team = {"p2: Charizard": opp}
     battle.weather = {Weather.SUNNYDAY: 1}
@@ -251,10 +256,18 @@ def test_observation_encoder_space_and_ablation() -> None:
     assert enc_off.observation_space.contains(obs_off)
     assert obs_on["species_ids"].dtype == np.int64
     assert obs_on["continuous"].dtype == np.float32
+    assert "prob_features" in obs_on
 
-    # Unrevealed Hurricane & Heavy-Duty Boots should have positive probability when enabled, 0 when off
-    tail = enc_on.move_prob_dim + enc_on.item_prob_dim
-    assert obs_on["continuous"][-tail:].sum() > obs_off["continuous"][-tail:].sum()
+    # Verify move 0 (STAB Flamethrower) is flagged as best damage & move 1 (Ground) as immune
+    move0_offset = 42 * 2
+    move1_offset = move0_offset + 13
+    assert obs_on["continuous"][move0_offset + 8] == 1.0   # STAB flag
+    assert obs_on["continuous"][move0_offset + 12] == 1.0  # best damage move flag
+    assert obs_on["continuous"][move1_offset + 9] == 1.0   # immune flag
+    assert obs_on["continuous"][move1_offset + 11] == 0.0  # zero estimated damage
+
+    # Unrevealed Hurricane & Heavy-Duty Boots have positive probability when enabled, 0 when off
+    assert obs_on["prob_features"].sum() > obs_off["prob_features"].sum()
 
 
 def test_env_200_battle_random_legal_rollout() -> None:
