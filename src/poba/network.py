@@ -1,4 +1,4 @@
-"""Custom PyTorch feature extractor and MaskablePPO builder for PoBa."""
+"""Custom PyTorch feature extractor, LR schedule, and MaskablePPO builder for PoBa."""
 
 import io
 import zipfile
@@ -14,8 +14,20 @@ from torch import nn
 from poba.config import PPOConfig
 
 
+class LinearLRSchedule:
+    """Picklable linear learning rate decay schedule compatible with SB3 checkpointing."""
+
+    def __init__(self, initial_lr: float, min_lr: float = 1e-5) -> None:
+        self.initial_lr = float(initial_lr)
+        self.min_lr = float(min_lr)
+
+    def __call__(self, progress_remaining: float) -> float:
+        """Interpolate linearly from initial_lr (progress=1.0) to min_lr (progress=0.0)."""
+        return self.min_lr + float(progress_remaining) * (self.initial_lr - self.min_lr)
+
+
 class PoBaFeaturesExtractor(BaseFeaturesExtractor):
-    """Combines learned embeddings for Pokémon/move IDs with continuous state features."""
+    """Combines categorical embeddings, active battle features, and a ProbTracker bottleneck."""
 
     def __init__(
         self,
@@ -24,6 +36,7 @@ class PoBaFeaturesExtractor(BaseFeaturesExtractor):
         species_emb_dim: int = 32,
         move_emb_dim: int = 16,
         type_emb_dim: int = 8,
+        prob_emb_dim: int = 64,
     ) -> None:
         super().__init__(observation_space, features_dim=features_dim)
 
@@ -38,10 +51,30 @@ class PoBaFeaturesExtractor(BaseFeaturesExtractor):
         self.move_emb = nn.Embedding(self.num_moves, move_emb_dim, padding_idx=0)
         self.type_emb = nn.Embedding(self.num_types, type_emb_dim, padding_idx=0)
 
-        # Total concatenated width: 2 species + 4 moves + 4 move types + continuous vector
-        in_dim = 2 * species_emb_dim + 4 * move_emb_dim + 4 * type_emb_dim + continuous_dim
+        # Compress sparse Smogon move/item probabilities via a dedicated bottleneck branch
+        self.has_prob_features = "prob_features" in observation_space.spaces
+        if self.has_prob_features:
+            prob_dim = int(observation_space["prob_features"].shape[0])
+            self.prob_encoder: nn.Module | None = nn.Sequential(
+                nn.Linear(prob_dim, prob_emb_dim),
+                nn.LayerNorm(prob_emb_dim),
+                nn.ReLU(),
+            )
+            prob_out_dim = prob_emb_dim
+        else:
+            self.prob_encoder = None
+            prob_out_dim = 0
 
-        # Project mixed categorical/continuous representation into a normalized latent vector
+        # Total width: 2 species + 4 moves + 4 move types + continuous state + compressed probs
+        in_dim = (
+            2 * species_emb_dim
+            + 4 * move_emb_dim
+            + 4 * type_emb_dim
+            + continuous_dim
+            + prob_out_dim
+        )
+
+        # Project mixed representation into a normalized latent feature vector
         self.mlp = nn.Sequential(
             nn.Linear(in_dim, features_dim),
             nn.LayerNorm(features_dim),
@@ -52,20 +85,22 @@ class PoBaFeaturesExtractor(BaseFeaturesExtractor):
         )
 
     def forward(self, observations: dict[str, th.Tensor]) -> th.Tensor:
-        """Embed categorical IDs, concatenate continuous features, and apply MLP."""
+        """Embed categorical IDs, compress ProbTracker vector, concatenate, and apply MLP."""
         species_ids = observations["species_ids"].long().clamp(0, self.num_species - 1)
         move_ids = observations["move_ids"].long().clamp(0, self.num_moves - 1)
         move_types = observations["move_types"].long().clamp(0, self.num_types - 1)
 
-        # Flatten each embedding tensor from (batch, slots, emb_dim) to (batch, slots * emb_dim)
         batch_size = species_ids.shape[0]
-        sp_vec = self.species_emb(species_ids).reshape(batch_size, -1)
-        mv_vec = self.move_emb(move_ids).reshape(batch_size, -1)
-        tp_vec = self.type_emb(move_types).reshape(batch_size, -1)
-        cont_vec = observations["continuous"].float()
+        parts = [
+            self.species_emb(species_ids).reshape(batch_size, -1),
+            self.move_emb(move_ids).reshape(batch_size, -1),
+            self.type_emb(move_types).reshape(batch_size, -1),
+            observations["continuous"].float(),
+        ]
+        if self.prob_encoder is not None:
+            parts.append(self.prob_encoder(observations["prob_features"].float()))
 
-        combined = th.cat([sp_vec, mv_vec, tp_vec, cont_vec], dim=-1)
-        return self.mlp(combined)
+        return self.mlp(th.cat(parts, dim=-1))
 
 
 def build_maskable_ppo(
@@ -77,9 +112,16 @@ def build_maskable_ppo(
     device: str = "auto",
     verbose: int = 1,
 ) -> MaskablePPO:
-    """Construct a MaskablePPO agent with PoBaFeaturesExtractor and split Actor/Critic heads."""
+    """Construct a MaskablePPO agent with PoBaFeaturesExtractor and optional linear LR decay."""
     cfg = ppo_config or PPOConfig()
     arch = net_arch or [256, 128]
+
+    # Use linear decay by default to stabilize late-stage policy convergence
+    lr = (
+        LinearLRSchedule(cfg.learning_rate, cfg.min_learning_rate)
+        if cfg.lr_schedule == "linear"
+        else cfg.learning_rate
+    )
 
     policy_kwargs = {
         "features_extractor_class": PoBaFeaturesExtractor,
@@ -90,7 +132,7 @@ def build_maskable_ppo(
     return MaskablePPO(
         "MultiInputPolicy",
         env,
-        learning_rate=cfg.learning_rate,
+        learning_rate=lr,
         n_steps=cfg.n_steps,
         batch_size=cfg.batch_size,
         n_epochs=cfg.n_epochs,

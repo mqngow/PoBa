@@ -56,6 +56,8 @@ class PPOConfig:
     """Default MaskablePPO hyperparameters for training."""
 
     learning_rate: float = 3e-4
+    min_learning_rate: float = 3e-5
+    lr_schedule: str = "linear"
     n_steps: int = 2048
     batch_size: int = 64
     n_epochs: int = 10

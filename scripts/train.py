@@ -39,10 +39,10 @@ def main() -> None:
         help="Training curriculum phase to execute.",
     )
     parser.add_argument("--run-name", type=str, default="poba_run", help="Run identifier.")
-    parser.add_argument("--random-steps", type=int, default=50_000)
-    parser.add_argument("--max-power-steps", type=int, default=50_000)
-    parser.add_argument("--heuristic-steps", type=int, default=100_000)
-    parser.add_argument("--self-play-steps", type=int, default=200_000)
+    parser.add_argument("--random-steps", type=int, default=100_000)
+    parser.add_argument("--max-power-steps", type=int, default=250_000)
+    parser.add_argument("--heuristic-steps", type=int, default=350_000)
+    parser.add_argument("--self-play-steps", type=int, default=300_000)
     parser.add_argument("--save-freq", type=int, default=25_000)
     parser.add_argument(
         "--n-envs",
@@ -61,8 +61,17 @@ def main() -> None:
         default=512,
         help="Rollout steps per env before each PPO update (total batch = n_steps * n_envs).",
     )
-    parser.add_argument("--batch-size", type=int, default=128)
-    parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--batch-size", type=int, default=256)
+    parser.add_argument("--n-epochs", type=int, default=4, help="PPO epochs per rollout update.")
+    parser.add_argument("--lr", type=float, default=2e-4, help="Initial learning rate.")
+    parser.add_argument("--min-lr", type=float, default=2e-5, help="Final LR for linear decay.")
+    parser.add_argument(
+        "--lr-schedule",
+        choices=["linear", "constant"],
+        default="linear",
+        help="Learning rate schedule across each curriculum stage.",
+    )
+    parser.add_argument("--ent-coef", type=float, default=0.01, help="Entropy bonus coefficient.")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
         "--no-prob-tracker",
@@ -85,8 +94,12 @@ def main() -> None:
     )
     ppo_cfg = PPOConfig(
         learning_rate=args.lr,
+        min_learning_rate=args.min_lr,
+        lr_schedule=args.lr_schedule,
         n_steps=args.n_steps,
         batch_size=args.batch_size,
+        n_epochs=args.n_epochs,
+        ent_coef=args.ent_coef,
         seed=args.seed,
     )
 
