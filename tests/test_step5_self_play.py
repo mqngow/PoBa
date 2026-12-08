@@ -188,3 +188,32 @@ def test_self_play_callback_and_curriculum_runner(tmp_path) -> None:
     assert final_path.exists()
     # selfplay_init.zip plus at least one periodic snapshot from SelfPlayCallback
     assert len(pool.checkpoint_paths) >= 2
+
+
+def test_run_curriculum_saves_interrupted_checkpoint(tmp_path, monkeypatch) -> None:
+    """Pressing Ctrl+C (KeyboardInterrupt) mid-stage should save interrupted.zip cleanly."""
+    encoder = BattleObservationEncoder(prob_tracker=None)
+    pool = OpponentPoolPlayer(encoder=encoder, seed=7, device="cpu")
+    env = ActionMasker(_DummySelfPlayEnv(encoder.observation_space, pool), lambda e: e.action_masks())
+    model = build_maskable_ppo(
+        env,
+        ppo_config=PPOConfig(n_steps=16, batch_size=8, n_epochs=1),
+        features_dim=64,
+        net_arch=[32],
+        device="cpu",
+        verbose=0,
+    )
+
+    def _raise_interrupt(*_args, **_kwargs):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(model, "learn", _raise_interrupt)
+    ckpt_dir = tmp_path / "paused_ckpts"
+    saved = run_curriculum(
+        model=model,
+        opponent_pool=pool,
+        stages=[CurriculumStage("random", 100)],
+        checkpoint_dir=ckpt_dir,
+    )
+    assert saved == ckpt_dir / "interrupted.zip"
+    assert saved.exists()

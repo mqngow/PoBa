@@ -240,39 +240,48 @@ def run_curriculum(
     ckpt_dir.mkdir(parents=True, exist_ok=True)
 
     first_stage = True
-    for stage in stages:
-        if stage.timesteps <= 0:
-            continue
+    try:
+        for stage in stages:
+            if stage.timesteps <= 0:
+                continue
 
-        if stage.name == "self_play":
-            # Seed the self-play pool with the current post-warmup policy before training
-            seed_ckpt = ckpt_dir / "selfplay_init.zip"
-            model.save(seed_ckpt)
-            _broadcast_checkpoint(model, opponent_pool, seed_ckpt)
-            _broadcast_fixed_opponent(model, opponent_pool, None)
+            if stage.name == "self_play":
+                # Seed the self-play pool with the current post-warmup policy before training
+                seed_ckpt = ckpt_dir / "selfplay_init.zip"
+                model.save(seed_ckpt)
+                _broadcast_checkpoint(model, opponent_pool, seed_ckpt)
+                _broadcast_fixed_opponent(model, opponent_pool, None)
 
-            callback = SelfPlayCallback(
-                opponent_pool=opponent_pool,
-                checkpoint_dir=ckpt_dir,
-                save_freq=save_freq,
-                verbose=1,
-            )
-            model.learn(
-                total_timesteps=stage.timesteps,
-                callback=callback,
-                reset_num_timesteps=first_stage,
-                tb_log_name=tb_log_name,
-            )
-        else:
-            _broadcast_fixed_opponent(model, opponent_pool, stage.name)
-            model.learn(
-                total_timesteps=stage.timesteps,
-                reset_num_timesteps=first_stage,
-                tb_log_name=tb_log_name,
-            )
-            model.save(ckpt_dir / f"stage_{stage.name}.zip")
+                callback = SelfPlayCallback(
+                    opponent_pool=opponent_pool,
+                    checkpoint_dir=ckpt_dir,
+                    save_freq=save_freq,
+                    verbose=1,
+                )
+                model.learn(
+                    total_timesteps=stage.timesteps,
+                    callback=callback,
+                    reset_num_timesteps=first_stage,
+                    tb_log_name=tb_log_name,
+                )
+            else:
+                _broadcast_fixed_opponent(model, opponent_pool, stage.name)
+                model.learn(
+                    total_timesteps=stage.timesteps,
+                    reset_num_timesteps=first_stage,
+                    tb_log_name=tb_log_name,
+                )
+                model.save(ckpt_dir / f"stage_{stage.name}.zip")
 
-        first_stage = False
+            first_stage = False
+    except KeyboardInterrupt:
+        # Save in-progress weights and optimizer state so training can resume with --resume
+        interrupted_path = ckpt_dir / "interrupted.zip"
+        model.save(interrupted_path)
+        print(
+            f"\n[Paused] Saved checkpoint at {model.num_timesteps} steps -> {interrupted_path}"
+        )
+        return interrupted_path
 
     final_path = ckpt_dir / "final_model.zip"
     model.save(final_path)
