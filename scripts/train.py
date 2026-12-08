@@ -4,17 +4,15 @@ import argparse
 from pathlib import Path
 
 from poba.config import CHECKPOINTS_DIR, LOGS_DIR, EnvConfig, PPOConfig
-from poba.env import make_poba_env
+from poba.env import make_vec_poba_env
 from poba.network import build_maskable_ppo, load_maskable_ppo
-from poba.observation import BattleObservationEncoder
-from poba.prob_tracker import ProbTracker
-from poba.self_play import CurriculumStage, OpponentPoolPlayer, run_curriculum
+from poba.self_play import CurriculumStage, run_curriculum
 
 
 def _build_stages(args: argparse.Namespace) -> list[CurriculumStage]:
     """Assemble the curriculum stage list requested via CLI flags."""
     if args.phase == "smoke":
-        return [CurriculumStage("random", args.n_steps)]
+        return [CurriculumStage("random", args.n_steps * args.n_envs)]
     if args.phase == "warmup":
         return [
             CurriculumStage("random", args.random_steps),
@@ -46,8 +44,24 @@ def main() -> None:
     parser.add_argument("--heuristic-steps", type=int, default=100_000)
     parser.add_argument("--self-play-steps", type=int, default=200_000)
     parser.add_argument("--save-freq", type=int, default=25_000)
-    parser.add_argument("--n-steps", type=int, default=2048)
-    parser.add_argument("--batch-size", type=int, default=64)
+    parser.add_argument(
+        "--n-envs",
+        type=int,
+        default=4,
+        help="Number of parallel Showdown worker environments (default 4).",
+    )
+    parser.add_argument(
+        "--no-subproc",
+        action="store_true",
+        help="Use DummyVecEnv instead of SubprocVecEnv (useful for debugging).",
+    )
+    parser.add_argument(
+        "--n-steps",
+        type=int,
+        default=512,
+        help="Rollout steps per env before each PPO update (total batch = n_steps * n_envs).",
+    )
+    parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument(
@@ -76,10 +90,13 @@ def main() -> None:
         seed=args.seed,
     )
 
-    tracker = ProbTracker.from_file(enabled=env_cfg.use_prob_tracker)
-    encoder = BattleObservationEncoder(prob_tracker=tracker)
-    opponent_pool = OpponentPoolPlayer(encoder=encoder, seed=args.seed, device=args.device)
-    env = make_poba_env(opponent=opponent_pool, env_config=env_cfg, prob_tracker=tracker)
+    # Spawn parallel Showdown workers (each with its own OpponentPoolPlayer)
+    env = make_vec_poba_env(
+        n_envs=args.n_envs,
+        env_config=env_cfg,
+        seed=args.seed,
+        use_subproc=not args.no_subproc,
+    )
 
     ckpt_dir = CHECKPOINTS_DIR / args.run_name
     tb_dir = LOGS_DIR / "tensorboard"
@@ -101,7 +118,7 @@ def main() -> None:
         stages = _build_stages(args)
         final_ckpt = run_curriculum(
             model=model,
-            opponent_pool=opponent_pool,
+            opponent_pool=None,
             stages=stages,
             checkpoint_dir=ckpt_dir,
             save_freq=args.save_freq,

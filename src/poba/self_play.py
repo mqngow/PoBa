@@ -154,11 +154,11 @@ class OpponentPoolPlayer(Player):
 
 
 class SelfPlayCallback(BaseCallback):
-    """Periodically saves policy snapshots and registers them in OpponentPoolPlayer."""
+    """Periodically saves policy snapshots and broadcasts them to all opponent pools."""
 
     def __init__(
         self,
-        opponent_pool: OpponentPoolPlayer,
+        opponent_pool: OpponentPoolPlayer | None,
         checkpoint_dir: Path,
         save_freq: int = 10_000,
         prefix: str = "selfplay",
@@ -170,6 +170,7 @@ class SelfPlayCallback(BaseCallback):
         self.save_freq = save_freq
         self.prefix = prefix
         self._last_save_step = 0
+        self._saved_count = 0
 
     def _on_step(self) -> bool:
         # Trigger save whenever at least save_freq timesteps have elapsed since last snapshot
@@ -178,8 +179,17 @@ class SelfPlayCallback(BaseCallback):
             self.checkpoint_dir.mkdir(parents=True, exist_ok=True)
             ckpt_path = self.checkpoint_dir / f"{self.prefix}_{self.num_timesteps}.zip"
             self.model.save(ckpt_path)
-            self.opponent_pool.add_checkpoint(ckpt_path)
-            self.logger.record("self_play/pool_size", len(self.opponent_pool.checkpoint_paths))
+            self._saved_count += 1
+
+            # Update direct pool (single-env) or broadcast across SubprocVecEnv workers
+            if self.opponent_pool is not None:
+                self.opponent_pool.add_checkpoint(ckpt_path)
+                pool_size = len(self.opponent_pool.checkpoint_paths)
+            else:
+                self.training_env.env_method("add_checkpoint", str(ckpt_path))
+                pool_size = self._saved_count
+
+            self.logger.record("self_play/pool_size", pool_size)
             if self.verbose > 0:
                 print(f"[SelfPlay] Saved checkpoint -> {ckpt_path}")
         return True
@@ -193,9 +203,33 @@ class CurriculumStage:
     timesteps: int
 
 
+def _broadcast_fixed_opponent(
+    model: MaskablePPO, opponent_pool: OpponentPoolPlayer | None, name: str | None
+) -> None:
+    """Set fixed opponent on direct pool or across all parallel VecEnv workers."""
+    if opponent_pool is not None:
+        opponent_pool.set_fixed_opponent(name)
+    else:
+        vec_env = model.get_env()
+        assert vec_env is not None
+        vec_env.env_method("set_fixed_opponent", name)
+
+
+def _broadcast_checkpoint(
+    model: MaskablePPO, opponent_pool: OpponentPoolPlayer | None, ckpt_path: Path
+) -> None:
+    """Register checkpoint on direct pool or across all parallel VecEnv workers."""
+    if opponent_pool is not None:
+        opponent_pool.add_checkpoint(ckpt_path)
+    else:
+        vec_env = model.get_env()
+        assert vec_env is not None
+        vec_env.env_method("add_checkpoint", str(ckpt_path))
+
+
 def run_curriculum(
     model: MaskablePPO,
-    opponent_pool: OpponentPoolPlayer,
+    opponent_pool: OpponentPoolPlayer | None,
     stages: list[CurriculumStage],
     checkpoint_dir: Path,
     save_freq: int = 10_000,
@@ -214,8 +248,8 @@ def run_curriculum(
             # Seed the self-play pool with the current post-warmup policy before training
             seed_ckpt = ckpt_dir / "selfplay_init.zip"
             model.save(seed_ckpt)
-            opponent_pool.add_checkpoint(seed_ckpt)
-            opponent_pool.set_fixed_opponent(None)
+            _broadcast_checkpoint(model, opponent_pool, seed_ckpt)
+            _broadcast_fixed_opponent(model, opponent_pool, None)
 
             callback = SelfPlayCallback(
                 opponent_pool=opponent_pool,
@@ -230,7 +264,7 @@ def run_curriculum(
                 tb_log_name=tb_log_name,
             )
         else:
-            opponent_pool.set_fixed_opponent(stage.name)
+            _broadcast_fixed_opponent(model, opponent_pool, stage.name)
             model.learn(
                 total_timesteps=stage.timesteps,
                 reset_num_timesteps=first_stage,
